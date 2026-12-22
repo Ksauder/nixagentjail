@@ -1,5 +1,5 @@
 {
-  description = "NixOS in MicroVMs";
+  description = "Run AI coding agents in disposable NixOS MicroVMs on macOS and Linux";
 
   nixConfig = {
     extra-substituters = [ "https://microvm.cachix.org" ];
@@ -16,14 +16,33 @@
 
   outputs = { self, nixpkgs, microvm }:
     let
-      mkVm = import ./lib/mk-vm.nix { inherit nixpkgs microvm; };
-      example = mkVm { hostSystem = "aarch64-darwin"; };
+      jailModule = import ./modules/jail.nix { inherit nixpkgs microvm; };
+
+      # evaluates one jail; read `.package`, `.nixos` or `.runner` from the result
+      mkJail = settings:
+        (nixpkgs.lib.evalModules { modules = [ jailModule settings ]; }).config;
+
+      presets.claude = import ./presets/claude.nix;
+
+      systems = [ "aarch64-darwin" "aarch64-linux" "x86_64-linux" ];
+      runclaude = system: mkJail {
+        imports = [ presets.claude ];
+        name = "runclaude";
+        hostSystem = system;
+      };
     in {
-      lib = { inherit mkVm; };
+      lib = { inherit mkJail presets jailModule; };
 
-      homeManagerModules.default = import ./modules/home-manager.nix { inherit mkVm; };
+      homeManagerModules.default = import ./modules/home-manager.nix { inherit jailModule; };
 
-      packages.aarch64-darwin.default = example.package;
-      nixosConfigurations.agentvm = example.nixos;
+      packages = nixpkgs.lib.genAttrs systems (system:
+        let jail = runclaude system;
+        in { runclaude = jail.package; default = jail.package; });
+
+      # the guest, for inspection: nix eval .#nixosConfigurations.runclaude-<system>.config...
+      nixosConfigurations = nixpkgs.lib.listToAttrs (map (system: {
+        name = "runclaude-${system}";
+        value = (runclaude system).nixos;
+      }) systems);
     };
 }

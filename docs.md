@@ -1,124 +1,127 @@
 # nixagentjail
 
-Run a NixOS guest in a [microvm.nix](https://github.com/microvm-nix/microvm.nix) MicroVM, launched from a single wrapper command on the host. On Apple Silicon the default hypervisor is `vfkit`.
+Run an AI coding agent (Claude Code by default) inside a disposable NixOS [microvm.nix](https://github.com/microvm-nix/microvm.nix) MicroVM, on an Apple Silicon Mac or a Linux machine. From a project directory, `runclaude` boots a VM that sees only that directory, runs the agent in it over SSH, and shuts the VM down when the agent exits.
+
+The agent can read and write the project and anything you explicitly share in. The rest of your home directory, Keychain, SSH keys and host processes stay out of its reach. It has NAT network access to the internet (on Linux, also to services on the host's loopback, through qemu's user networking).
 
 ## Layout
 
 | File | Purpose |
 | --- | --- |
-| `flake.nix` | Exposes `lib.mkVm`, a Home Manager module, and an example VM. |
-| `lib/options.nix` | The settings schema accepted by `mkVm` (and by each Home Manager VM entry). |
-| `lib/mk-vm.nix` | Turns settings into a NixOS guest, the microvm runner, and a wrapper command. |
-| `modules/home-manager.nix` | Home Manager module that installs one wrapper command per configured VM. |
+| `flake.nix` | Exposes `lib.mkJail`, `lib.presets`, `lib.jailModule`, a Home Manager module, and the `runclaude` package for `aarch64-darwin`, `aarch64-linux` and `x86_64-linux`. |
+| `modules/jail.nix` | The jail module: its settings, and the launcher package built from them. |
+| `modules/guest.nix` | The guest NixOS configuration shared by every jail (shares, networking, sshd, the `agent` user). |
+| `modules/home-manager.nix` | Installs one launcher per entry in `programs.nixagentjail.jails`. |
+| `presets/claude.nix` | Jail settings for Claude Code (`lib.presets.claude`). |
 
 ## Prerequisites
 
 - Nix with flakes enabled.
-- The guest is `aarch64-linux`, so a Darwin host needs a Linux builder to build it (e.g. nix-darwin's `nix.linux-builder`, or a remote builder).
-  - One way to do it with a self configured build machine: https://abhinavsarkar.net/notes/2026-microvm-nix/
-- Optional: accept the flake's `nixConfig` so the `microvm.cachix.org` binary cache is used.
+- **macOS:** Apple Silicon. Jails run under `vfkit` with vmnet networking. You need a Linux builder for the `aarch64-linux` guest, e.g. nix-darwin's `nix.linux-builder` or a remote builder. One setup is described at https://abhinavsarkar.net/notes/2026-microvm-nix/.
+- **Linux:** `aarch64` or `x86_64`, with read-write access to `/dev/kvm` (usually membership in the `kvm` group). Jails run under qemu with user-mode networking and unprivileged virtiofsd, so they need no root, bridges or daemons. The guest has the host's architecture.
+- Optional: accept the flake's `nixConfig` to use the `microvm.cachix.org` binary cache.
 
-## Quick start: the example VM
-
-The flake ships a VM named `agentvm` with default settings for `aarch64-darwin`.
+## Quick start
 
 ```sh
-nix build .#            # builds ./result/bin/agentvm
-./result/bin/agentvm    # boots the VM (same as `agentvm run`)
+nix build github:<owner>/nixagentjail#runclaude
+cd ~/some/project
+/path/to/result/bin/runclaude            # or `runclaude` once installed via Home Manager
 ```
 
-Log in on the console as `root` with an empty password. From another terminal, shut it down with:
+Arguments go to the agent: `runclaude --resume` runs `claude --resume`.
 
-```sh
-./result/bin/agentvm stop
-```
+**Authentication.** Host credentials aren't shared into the guest (on macOS they live in the Keychain anyway). Either:
 
-Or run it directly without keeping a `result` link:
+- run `/login` in the first session. The credentials are saved in the guest's persistent `/var/lib/agent` and reused on later runs.
+- or run `claude setup-token` on the host and export `CLAUDE_CODE_OAUTH_TOKEN` (or `ANTHROPIC_API_KEY`) before running `runclaude`.
+- or store that token somewhere on the host and set `envCommands` to a command that prints it, so the launcher fetches it on each run:
 
-```sh
-nix run .#
-```
+  ```nix
+  # e.g. after `security add-generic-password -s claude-code-token -a "$USER" -w <token>`
+  envCommands.CLAUDE_CODE_OAUTH_TOKEN = "security find-generic-password -s claude-code-token -w";
+  ```
 
-The guest NixOS configuration is also exposed as `nixosConfigurations.agentvm` for inspection, e.g.
-`nix eval .#nixosConfigurations.agentvm.config.networking.hostName`.
+## What a launcher does
 
-## The wrapper command
+Each jail installs two commands, `<name>` and `<name>-shell`.
 
-`mkVm` produces a shell command named after the VM (`name`):
+`<name>`:
 
-| Invocation | Action |
-| --- | --- |
-| `<name>` or `<name> run` | Boot the VM in the foreground. |
-| `<name> stop` | Shut the VM down via its control socket. |
+1. Links the current directory to `<state>/workspace`. The guest mounts it at `/work`.
+2. Generates an SSH key in `<state>/keys` on first use and shares its public half into the guest.
+3. On Linux, starts one unprivileged `virtiofsd` per share (logging to `<state>/virtiofsd.log`), since qemu reaches virtiofs shares through it. vfkit serves shares itself.
+4. Boots the VM in the background, logging the hypervisor to `<state>/vm.log`. The guest console goes to `<state>/console.log` on macOS and to `vm.log` on Linux.
+5. Waits for SSH. On macOS it finds the guest's IP from its DHCP lease in `/var/db/dhcpd_leases` (matched by `mac`). On Linux it connects to `127.0.0.1:<sshPort>`, which qemu forwards to the guest.
+6. Runs `cd /work && exec <command> <args...>` as user `agent` over `ssh -t`, so you get a real terminal with resize support. Variables in `passEnv` are forwarded if they're set on the host. Each variable in `envCommands` that isn't already set is first set to its command's output; the launcher stops if a command fails.
+7. When the command exits, shuts the VM down (killing it if it hasn't stopped after 10 seconds) and stops the virtiofsd processes.
 
-Before starting, the wrapper `cd`s into the VM's state directory, which holds:
+Only one session per jail can run at a time, because they all use the same disk images. `<name>` refuses to start while the VM is running. It tracks the hypervisor's PID in `<state>/vm.pid`.
 
-- `var.img` — a persistent disk mounted at `/var` in the guest (created on first boot, `varSize` MiB).
-- `control.socket` — used by `stop`.
+`<name>-shell` opens a login shell as `agent` in `/work`. With arguments it runs them instead, e.g. `runclaude-shell systemctl status`.
 
-The state directory is `stateDir` if set, otherwise `${XDG_STATE_HOME:-$HOME/.local/state}/microvm/<name>`. Delete `var.img` to reset the guest's persistent state.
+- If a session is already running, it attaches to that VM. The VM keeps running when the shell exits, and `/work` is the directory that session mounted.
+- Otherwise it boots the VM against the current directory itself, and stops it when the shell exits.
 
-The host's `/nix/store` is shared read-only into the guest over virtiofs, so the guest closure isn't copied into a disk image.
+### State
+
+`<state>` is `stateDir` if set, otherwise `${XDG_STATE_HOME:-$HOME/.local/state}/nixagentjail/<name>`. It holds:
+
+- `var.img`: the guest's persistent `/var` (`varSize` MiB). The agent's home `/var/lib/agent`, with its logins, history and caches, lives here. Delete it to reset the jail.
+- `nix-store.img`: the writable store overlay, if the preset adds one (the Claude preset does).
+- `keys/`, `hostkeys/`, `workspace`, `vm.pid`, `control.socket`, the virtiofs sockets (Linux), and the logs.
+
+### What's in the guest
+
+- The host's `/nix/store`, shared read-only over virtiofs. Building the launcher pulls in the guest closure, so nothing is copied into a disk image.
+- `/work` (the project) and any extra `shares`, writable unless a share sets `readOnly = true`.
+- NAT networking, key-only `sshd`, and terminfo for all terminals. On Linux, sshd is only reachable through the forwarded port on the host's loopback.
+- A user `agent` with the UID set by `uid`. On macOS, files it writes in `/work` belong to you on the host when `uid` matches your host UID. On Linux, virtiofsd runs unprivileged as you, so whatever it creates on the host is yours. Keep `uid` equal to your host UID so permission checks in the guest match the host.
 
 ## Settings
 
-All options are defined in `lib/options.nix`:
+Defined in `modules/jail.nix`:
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `name` | string | `"agentvm"` | Guest hostname and wrapper command name. |
-| `hostSystem` | string | *(required for `mkVm`)* | System the hypervisor runs on, e.g. `"aarch64-darwin"`. |
-| `guestSystem` | string | `hostSystem` with `darwin` → `linux` | Guest system. Must match the host CPU architecture. |
-| `hypervisor` | string | `"vfkit"` | microvm.nix hypervisor backend. |
+| `name` | string | *(required; attribute name in Home Manager)* | Launcher name, guest hostname and state directory name. |
+| `command` | string | *(required; the preset sets it)* | Guest shell command run in `/work`. The launcher's arguments are appended. |
+| `hostSystem` | `"aarch64-darwin"`, `"aarch64-linux"` or `"x86_64-linux"` | *(required; HM `pkgs` system in Home Manager)* | System the launcher runs on. Picks the hypervisor: vfkit on macOS, qemu on Linux. |
+| `guestSystem` | string | `hostSystem` with `darwin` → `linux` | Guest system. |
 | `vcpu` | positive int | `2` | Virtual CPUs. |
-| `mem` | positive int | `1024` | Memory in MiB. |
-| `varSize` | positive int | `256` | Size of the persistent `/var` volume in MiB. |
-| `shares` | list of attrs | `[ ]` | Extra virtiofs shares in `microvm.shares` format; `proto` defaults to `"virtiofs"`. |
-| `stateDir` | null or string | `null` | Where `var.img` and `control.socket` live. |
-| `modules` | list of NixOS modules | `[ ]` | Extra NixOS modules for the guest. |
+| `mem` | positive int | `3072` | Memory in MiB. |
+| `varSize` | positive int | `2048` | Size of the persistent `/var` volume in MiB. |
+| `passEnv` | list of strings | `[ ]` | Host environment variables forwarded into sessions. |
+| `envCommands` | attrs of strings | `{ }` | Variables forwarded into sessions, each set to the output of a host shell command (e.g. reading the agent's subscription token from a keychain or password manager). Skipped for variables already set on the host. Values never enter the Nix store. |
+| `uid` | positive int | `501` on macOS, `1000` on Linux | UID of the guest `agent` user. Set it to your host UID (`id -u`) so `/work` is writable. |
+| `shares` | list of attrs | `[ ]` | Extra host directories to share in, in `microvm.shares` format. `proto` defaults to `"virtiofs"`. |
+| `guestModules` | list of NixOS modules | `[ ]` | Extra NixOS configuration for the guest, e.g. tools for the agent. |
+| `stateDir` | null or string | `null` | Overrides the state directory. |
+| `mac` | string | derived from `name` | Guest NIC MAC address. On macOS it's used to find the DHCP lease, so it must be unique per jail. |
+| `sshPort` | port | 20000–29999, derived from `name` | Linux only: loopback port forwarded to the guest's sshd. Must be free and unique per jail. |
 
-## Using `mkVm` from another flake
+The evaluated jail also has these read-only outputs:
 
-```nix
-{
-  inputs.nixagentjail.url = "github:<owner>/nixagentjail";
+- `package`: the launchers.
+- `nixos`: the guest's evaluated NixOS system.
+- `runner`: the unmodified microvm.nix runner.
 
-  outputs = { nixagentjail, ... }:
-    let
-      vm = nixagentjail.lib.mkVm {
-        name = "devbox";
-        hostSystem = "aarch64-darwin";
-        vcpu = 4;
-        mem = 4096;
-        varSize = 2048;
-        shares = [
-          { tag = "work"; source = "/Users/me/work"; mountPoint = "/work"; }
-        ];
-        modules = [
-          ({ pkgs, ... }: {
-            environment.systemPackages = [ pkgs.git pkgs.ripgrep ];
-          })
-        ];
-      };
-    in {
-      packages.aarch64-darwin.devbox = vm.package;
-      nixosConfigurations.devbox = vm.nixos;
-    };
-}
-```
+## The Claude preset
 
-`mkVm` returns an attrset:
+`presets/claude.nix` sets (the scalars with `mkDefault`, so you can override them):
 
-- `package` — the wrapper command (`bin/<name>`).
-- `runner` — the raw microvm.nix runner (`microvm-run`, `microvm-shutdown`, …).
-- `nixos` — the guest's evaluated NixOS system.
+- `command = "claude"`, `mem = 4096`, `varSize = 4096`.
+- `passEnv = [ "CLAUDE_CODE_OAUTH_TOKEN" "ANTHROPIC_API_KEY" ]`.
+- Installs `claude-code` and `git`, allows the unfree `claude-code` package, and sets `DISABLE_AUTOUPDATER=1`. The guest store is read-only, so you update Claude by updating `nixpkgs` and rebuilding.
+- Adds a writable overlay over the read-only store (`microvm.writableStoreOverlay`), backed by an 8 GiB `<state>/nix-store.img`, and enables flakes. The agent can run `nix build` in the guest without access to the host's nix-daemon.
+- Makes zsh the `agent` user's login shell (used by `<name>-shell`). An empty `~/.zshrc` keeps zsh's first-run wizard from appearing.
 
-## Using the Home Manager module
+Caveats:
 
-The module installs a wrapper command for every entry in `programs.nixagentjail.vms`. Each entry accepts the same settings as `mkVm`, except:
+- Every project appears as `/work` in the guest, so Claude stores the per-project history for all of them under that one path.
+- On macOS, if your host UID isn't 501, set `uid`. On Linux, set it if yours isn't 1000.
 
-- `name` defaults to the attribute name.
-- `hostSystem` defaults to the Home Manager `pkgs` system.
+## Home Manager
 
 ```nix
 {
@@ -127,15 +130,48 @@ The module installs a wrapper command for every entry in `programs.nixagentjail.
   # in your Home Manager configuration:
   imports = [ inputs.nixagentjail.homeManagerModules.default ];
 
-  programs.nixagentjail.vms = {
-    agentvm = { };
-    devbox = {
-      mem = 4096;
-      shares = [ { tag = "work"; source = "/Users/me/work"; mountPoint = "/work"; } ];
-      modules = [ ({ pkgs, ... }: { environment.systemPackages = [ pkgs.git ]; }) ];
-    };
+  programs.nixagentjail.jails.runclaude = {
+    imports = [ inputs.nixagentjail.lib.presets.claude ];
+    mem = 8192;
+    guestModules = [ ({ pkgs, ... }: {
+      environment.systemPackages = [ pkgs.nodejs pkgs.python3 ];
+    }) ];
   };
 }
 ```
 
-After switching, `agentvm` and `devbox` are on your `PATH`; run `devbox` to boot and `devbox stop` to shut down.
+After switching, `runclaude` and `runclaude-shell` are on your `PATH`. Each entry is a full module, so it can use `imports`. `name` defaults to the attribute name, and `hostSystem` to the Home Manager `pkgs` system.
+
+A jail for a different agent sets `command` itself instead of importing the Claude preset:
+
+```nix
+programs.nixagentjail.jails.runcodex = {
+  command = "codex";
+  envCommands.OPENAI_API_KEY = "op read op://Private/OpenAI/credential";
+  guestModules = [ ({ pkgs, ... }: { environment.systemPackages = [ pkgs.codex pkgs.git ]; }) ];
+};
+```
+
+## Without Home Manager
+
+`lib.mkJail` evaluates one jail from its settings:
+
+```nix
+{
+  inputs.nixagentjail.url = "github:<owner>/nixagentjail";
+
+  outputs = { nixagentjail, ... }:
+    let
+      jail = nixagentjail.lib.mkJail {
+        imports = [ nixagentjail.lib.presets.claude ];
+        name = "runclaude";
+        hostSystem = "x86_64-linux";
+      };
+    in {
+      packages.x86_64-linux.runclaude = jail.package;
+      nixosConfigurations.runclaude = jail.nixos;
+    };
+}
+```
+
+`lib.jailModule` is the module behind `mkJail`, for embedding jails in another module system.
