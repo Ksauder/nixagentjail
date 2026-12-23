@@ -12,8 +12,12 @@ let
   hostPkgs = nixpkgs.legacyPackages.${cfg.hostSystem};
   isDarwin = lib.hasSuffix "-darwin" cfg.hostSystem;
 
+  # secrets file variables travel over SSH under this prefix, since sshd only
+  # accepts names fixed at build time; the guest strips it before running
+  secretPrefix = "NIXAGENTJAIL_SECRET_";
+
   nixos = nixpkgs.lib.nixosSystem {
-    specialArgs.jail = cfg // { inherit isDarwin sentEnv; };
+    specialArgs.jail = cfg // { inherit isDarwin secretPrefix; };
     modules = [
       microvm.nixosModules.microvm
       ./guest.nix
@@ -22,23 +26,6 @@ let
   };
 
   runner = nixos.config.microvm.declaredRunner;
-
-  sentEnv = lib.unique (cfg.passEnv ++ lib.attrNames cfg.envCommands);
-
-  # a value already set on the host wins, so a single run can override the
-  # command. Each command is its own script, so the launcher's shellcheck
-  # doesn't reject user code.
-  fetchEnv = lib.concatStrings (lib.mapAttrsToList (var: cmd:
-    lib.throwIfNot (builtins.match "[A-Za-z_][A-Za-z0-9_]*" var != null)
-      "nixagentjail: envCommands: `${var}` is not a valid environment variable name" ''
-      if [ -z "''${${var}:-}" ]; then
-        if ! ${var}=$(${hostPkgs.writeShellScript "${cfg.name}-env-${var}" cmd}); then
-          echo "${cfg.name}: envCommands.${var} failed" >&2
-          exit 1
-        fi
-        export ${var}
-      fi
-    '') cfg.envCommands);
 
   # vfkit's stdio console needs a tty, which a backgrounded VM doesn't have,
   # and microvm.nix offers no way to change it, so log the console to a file.
@@ -88,6 +75,11 @@ let
     then lib.escapeShellArg cfg.stateDir
     else ''"''${XDG_STATE_HOME:-$HOME/.local/state}/nixagentjail/${cfg.name}"'';
 
+  secretsFile =
+    if cfg.secretsFile != null
+    then lib.escapeShellArg cfg.secretsFile
+    else ''"''${XDG_CONFIG_HOME:-$HOME/.config}/nixagentjail/${cfg.name}.secrets"'';
+
   # vmnet writes MACs to its lease file without leading zeros per octet
   leaseMac = lib.concatMapStringsSep ":"
     (octet:
@@ -101,6 +93,7 @@ let
   launcher = { cmd }: ''
     work=$PWD
     state=${stateDir}
+    secrets_file=${secretsFile}
     mkdir -p "$state/keys" "$state/hostkeys"
     cd "$state"
 
@@ -120,18 +113,43 @@ let
       -o UserKnownHostsFile=/dev/null
       -o LogLevel=ERROR
       ${lib.optionalString (!isDarwin) "-p ${toString cfg.sshPort}"}
-      ${lib.concatMapStringsSep " " (var: "-o SendEnv=${var}") sentEnv}
+      ${lib.concatMapStringsSep " " (var: "-o SendEnv=${var}") cfg.passEnv}
+      -o "SendEnv=${secretPrefix}*"
     )
 
-    ${fetchEnv}
+    # KEY=value lines, read as data rather than sourced; a variable already
+    # set on the host wins, so a single run can override the file
+    if [ -f "$secrets_file" ]; then
+      lineno=0
+      while IFS= read -r line || [ -n "$line" ]; do
+        lineno=$((lineno + 1))
+        line=''${line%$'\r'}
+        line=''${line#"''${line%%[![:space:]]*}"}
+        case $line in "" | "#"*) continue ;; esac
+        line=''${line#export }
+        key=''${line%%=*}
+        if [ "$key" = "$line" ] || ! [[ $key =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+          echo "${cfg.name}: $secrets_file:$lineno: expected KEY=value" >&2
+          exit 1
+        fi
+        value=''${line#*=}
+        if [[ $value =~ ^\"(.*)\"$ || $value =~ ^\'(.*)\'$ ]]; then
+          value=''${BASH_REMATCH[1]}
+        fi
+        # printenv only sees the exported environment, not the launcher's own variables
+        if host_value=$(printenv "$key"); then value=$host_value; fi
+        export "${secretPrefix}$key=$value"
+      done <"$secrets_file"
+    fi
+
     ${if cmd == null then ''
       # shellcheck disable=SC2016
-      remote='cd /work && exec "$SHELL" -l'
-      if [ $# -gt 0 ]; then remote='cd /work && exec'; fi
+      remote='eval "$(nixagentjail-env)" && cd /work && exec "$SHELL" -l'
+      if [ $# -gt 0 ]; then remote='eval "$(nixagentjail-env)" && cd /work && exec'; fi
     '' else ''
       # cmd is guest shell code, expanded there
       # shellcheck disable=SC2016
-      remote=${lib.escapeShellArg "cd /work && exec ${cmd}"}
+      remote=${lib.escapeShellArg ''eval "$(nixagentjail-env)" && cd /work && exec ${cmd}''}
     ''}
     for arg in "$@"; do
       remote+=" $(printf '%q' "$arg")"
@@ -291,18 +309,26 @@ in
       description = "Host environment variables forwarded into the session over SSH, when set.";
     };
 
-    envCommands = mkOption {
+    env = mkOption {
       type = types.attrsOf types.str;
       default = { };
-      example = {
-        CLAUDE_CODE_OAUTH_TOKEN = "security find-generic-password -s claude-code-token -w";
-      };
+      example = { CLAUDE_CODE_DISABLE_TELEMETRY = "1"; };
       description = ''
-        Environment variables for the session, each set to the output of a
-        host shell command run by the launcher, e.g. to read an agent's
-        subscription token from a keychain or password manager. The command
-        runs only when the variable isn't already set on the host, and the
-        launcher aborts if it fails. Values never enter the Nix store.
+        Environment variables set in every session. They're built into the
+        guest, so they land in the world-readable Nix store: put secrets in
+        `secretsFile` instead, which overrides these.
+      '';
+    };
+
+    secretsFile = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      example = "/home/me/.secrets/runclaude.secrets";
+      description = ''
+        Host file of `KEY=value` lines set as environment variables in the
+        session, e.g. an agent's subscription token. It's read on each launch,
+        so its values never enter the Nix store; a missing file is skipped.
+        Defaults to $XDG_CONFIG_HOME/nixagentjail/<name>.secrets at runtime.
       '';
     };
 

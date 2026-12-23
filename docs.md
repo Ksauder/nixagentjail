@@ -35,11 +35,12 @@ Arguments go to the agent: `runclaude --resume` runs `claude --resume`.
 
 - run `/login` in the first session. The credentials are saved in the guest's persistent `/var/lib/agent` and reused on later runs.
 - or run `claude setup-token` on the host and export `CLAUDE_CODE_OAUTH_TOKEN` (or `ANTHROPIC_API_KEY`) before running `runclaude`.
-- or store that token somewhere on the host and set `envCommands` to a command that prints it, so the launcher fetches it on each run:
+- or put that token in the jail's secrets file, `~/.config/nixagentjail/runclaude.secrets` (see [Environment and secrets](#environment-and-secrets)):
 
-  ```nix
-  # e.g. after `security add-generic-password -s claude-code-token -a "$USER" -w <token>`
-  envCommands.CLAUDE_CODE_OAUTH_TOKEN = "security find-generic-password -s claude-code-token -w";
+  ```sh
+  mkdir -p ~/.config/nixagentjail
+  install -m 600 /dev/null ~/.config/nixagentjail/runclaude.secrets
+  echo 'CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-...' >>~/.config/nixagentjail/runclaude.secrets
   ```
 
 ## What a launcher does
@@ -53,7 +54,7 @@ Each jail installs two commands, `<name>` and `<name>-shell`.
 3. On Linux, starts one unprivileged `virtiofsd` per share (logging to `<state>/virtiofsd.log`), since qemu reaches virtiofs shares through it. vfkit serves shares itself.
 4. Boots the VM in the background, logging the hypervisor to `<state>/vm.log`. The guest console goes to `<state>/console.log` on macOS and to `vm.log` on Linux.
 5. Waits for SSH. On macOS it finds the guest's IP from its DHCP lease in `/var/db/dhcpd_leases` (matched by `mac`). On Linux it connects to `127.0.0.1:<sshPort>`, which qemu forwards to the guest.
-6. Runs `cd /work && exec <command> <args...>` as user `agent` over `ssh -t`, so you get a real terminal with resize support. Variables in `passEnv` are forwarded if they're set on the host. Each variable in `envCommands` that isn't already set is first set to its command's output; the launcher stops if a command fails.
+6. Runs `cd /work && exec <command> <args...>` as user `agent` over `ssh -t`, so you get a real terminal with resize support. Variables in `passEnv` are forwarded if they're set on the host. The jail's `env` and [secrets file](#environment-and-secrets) are set too.
 7. When the command exits, shuts the VM down (killing it if it hasn't stopped after 10 seconds) and stops the virtiofsd processes.
 
 Only one session per jail can run at a time, because they all use the same disk images. `<name>` refuses to start while the VM is running. It tracks the hypervisor's PID in `<state>/vm.pid`.
@@ -70,6 +71,33 @@ Only one session per jail can run at a time, because they all use the same disk 
 - `var.img`: the guest's persistent `/var` (`varSize` MiB). The agent's home `/var/lib/agent`, with its logins, history and caches, lives here. Delete it to reset the jail.
 - `nix-store.img`: the writable store overlay, if the preset adds one (the Claude preset does).
 - `keys/`, `hostkeys/`, `workspace`, `vm.pid`, `control.socket`, the virtiofs sockets (Linux), and the logs.
+
+### Environment and secrets
+
+Sessions get variables from two places, applied in this order:
+
+1. `env`, set in the jail's Nix config. It's built into the guest, so the values are in the world-readable Nix store and in your config's repo. Use it for settings, never secrets.
+
+   ```nix
+   env.CLAUDE_CODE_DISABLE_TELEMETRY = "1";
+   ```
+
+2. The secrets file, `secretsFile`, by default `${XDG_CONFIG_HOME:-$HOME/.config}/nixagentjail/<name>.secrets`. It's read on every launch, so its values never enter the Nix store, and changing it needs no rebuild. A missing file is skipped. Its variables override `env`.
+
+   ```sh
+   # comments and blank lines are ignored
+   CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-...
+   export GITHUB_TOKEN="ghp_..."
+   ```
+
+The secrets file format:
+
+- One `KEY=value` per line. An optional `export ` prefix and one pair of matching quotes around the value are stripped. Nothing else is interpreted: the file is read as data, not sourced, so `$`, backticks and `\` are kept as written.
+- A line that isn't `KEY=value` stops the launcher with its line number.
+- A variable that's already exported in your shell overrides the file, e.g. `CLAUDE_CODE_OAUTH_TOKEN=other runclaude`.
+- The values travel over SSH as `NIXAGENTJAIL_SECRET_<KEY>`, since sshd only accepts variable names fixed when the guest is built. Before running the command, the session renames them with `nixagentjail-env`, which also sets `env`, so the values never appear in a command line.
+
+Keep the secrets file private (`chmod 600`). Anything in it can be read by the agent in the guest.
 
 ### What's in the guest
 
@@ -92,7 +120,8 @@ Defined in `modules/jail.nix`:
 | `mem` | positive int | `3072` | Memory in MiB. |
 | `varSize` | positive int | `2048` | Size of the persistent `/var` volume in MiB. |
 | `passEnv` | list of strings | `[ ]` | Host environment variables forwarded into sessions. |
-| `envCommands` | attrs of strings | `{ }` | Variables forwarded into sessions, each set to the output of a host shell command (e.g. reading the agent's subscription token from a keychain or password manager). Skipped for variables already set on the host. Values never enter the Nix store. |
+| `env` | attrs of strings | `{ }` | Variables set in every session. Stored in the Nix store, so not for secrets. See [Environment and secrets](#environment-and-secrets). |
+| `secretsFile` | null or string | `null` | Host file of `KEY=value` lines set in sessions, read on each launch. Defaults to `$XDG_CONFIG_HOME/nixagentjail/<name>.secrets`. Overrides `env`. |
 | `uid` | positive int | `501` on macOS, `1000` on Linux | UID of the guest `agent` user. Set it to your host UID (`id -u`) so `/work` is writable. |
 | `shares` | list of attrs | `[ ]` | Extra host directories to share in, in `microvm.shares` format. `proto` defaults to `"virtiofs"`. |
 | `guestModules` | list of NixOS modules | `[ ]` | Extra NixOS configuration for the guest, e.g. tools for the agent. |
@@ -147,7 +176,7 @@ A jail for a different agent sets `command` itself instead of importing the Clau
 ```nix
 programs.nixagentjail.jails.runcodex = {
   command = "codex";
-  envCommands.OPENAI_API_KEY = "op read op://Private/OpenAI/credential";
+  # OPENAI_API_KEY=... goes in ~/.config/nixagentjail/runcodex.secrets
   guestModules = [ ({ pkgs, ... }: { environment.systemPackages = [ pkgs.codex pkgs.git ]; }) ];
 };
 ```

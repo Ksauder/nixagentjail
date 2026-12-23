@@ -1,7 +1,7 @@
 # The jail's NixOS guest. `jail` is the evaluated jail module (./jail.nix),
-# plus `isDarwin` and `sentEnv`. Shares are baked into the runner, so their
+# plus `isDarwin` and `secretPrefix`. Shares are baked into the runner, so their
 # sources are fixed names in the state dir that the launcher fills in before boot.
-{ config, jail, lib, ... }:
+{ config, jail, lib, pkgs, ... }:
 {
   nixpkgs.hostPlatform = jail.guestSystem;
   networking.hostName = jail.name;
@@ -73,6 +73,25 @@
 
   environment.enableAllTerminfo = true;
 
+  # prints shell code that sets `env`, then renames the launcher's secrets file
+  # variables to their real names; sessions eval it, so values never appear
+  # in argv, and every login shell gets the same variables
+  environment.systemPackages = [ (pkgs.writeShellApplication {
+    name = "nixagentjail-env";
+    text = ''
+      printf '%s' ${lib.escapeShellArg (lib.concatStrings (lib.mapAttrsToList (var: value:
+        lib.throwIfNot (builtins.match "[A-Za-z_][A-Za-z0-9_]*" var != null)
+          "nixagentjail: env: `${var}` is not a valid environment variable name"
+          "export ${var}=${lib.escapeShellArg value}\n") jail.env))}
+      q="'"
+      for var in $(compgen -e -X '!${jail.secretPrefix}*'); do
+        value=''${!var}
+        value=''${value//$q/$q\\$q$q}
+        printf 'unset %s; export %s=%s\n' "$var" "''${var#${jail.secretPrefix}}" "$q$value$q"
+      done
+    '';
+  }) ];
+
   services.openssh = {
     enable = true;
     authorizedKeysFiles = [ "/mnt/hostkeys/authorized_keys" ];
@@ -81,7 +100,7 @@
       KbdInteractiveAuthentication = false;
       # virtiofs files carry the host owner, which fails sshd's ownership checks if uid differs
       StrictModes = false;
-      AcceptEnv = lib.mkIf (jail.sentEnv != [ ]) jail.sentEnv;
+      AcceptEnv = jail.passEnv ++ [ "${jail.secretPrefix}*" ];
     };
   };
 
