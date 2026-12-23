@@ -1,7 +1,8 @@
 # The jail's NixOS guest. `jail` is the evaluated jail module (./jail.nix),
-# plus `isDarwin` and `secretPrefix`. Shares are baked into the runner, so their
-# sources are fixed names in the state dir that the launcher fills in before boot.
-{ config, jail, lib, pkgs, ... }:
+# plus `isDarwin` and `secretPrefix`; `slot` is the instance slot's `mac` and
+# `sshPort`. Shares and volumes are baked into the runner, so their sources are
+# fixed names in the slot's directory that the launcher fills in before boot.
+{ config, jail, slot, lib, pkgs, ... }:
 {
   nixpkgs.hostPlatform = jail.guestSystem;
   networking.hostName = jail.name;
@@ -19,11 +20,11 @@
     interfaces = [ {
       type = "user";
       id = "net0";
-      inherit (jail) mac;
+      inherit (slot) mac;
     } ];
     forwardPorts = lib.mkIf (!jail.isDarwin) [ {
       from = "host";
-      host = { address = "127.0.0.1"; port = jail.sshPort; };
+      host = { address = "127.0.0.1"; port = slot.sshPort; };
       guest.port = 22;
     } ];
 
@@ -64,9 +65,10 @@
     (lib.filter (share: share.readOnly) config.microvm.shares));
 
   # networkd sends a DUID client id by default, which vmnet records in its
-  # lease file instead of the MAC the launcher searches for
+  # lease file instead of the MAC the launcher searches for. Matching by type
+  # rather than MAC keeps the guest system identical across slots.
   systemd.network.networks."10-net0" = {
-    matchConfig.MACAddress = jail.mac;
+    matchConfig.Type = "ether";
     networkConfig.DHCP = "ipv4";
     dhcpV4Config.ClientIdentifier = "mac";
   };
@@ -84,7 +86,8 @@
           "nixagentjail: env: `${var}` is not a valid environment variable name"
           "export ${var}=${lib.escapeShellArg value}\n") jail.env))}
       q="'"
-      for var in $(compgen -e -X '!${jail.secretPrefix}*'); do
+      # only variables with the prefix are the ones sshd passed in
+      for var in "''${!${jail.secretPrefix}@}"; do
         value=''${!var}
         value=''${value//$q/$q\\$q$q}
         printf 'unset %s; export %s=%s\n' "$var" "''${var#${jail.secretPrefix}}" "$q$value$q"
